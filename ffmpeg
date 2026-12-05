@@ -1,0 +1,31 @@
+#!/bin/sh
+# jellyfin-ffmpeg-proxy: stands in for Jellyfin's ffmpeg. Put it in a copy of the jellyfin-ffmpeg folder as
+# "ffmpeg", rename the real binary to "ffmpeg.real", and bind-mount the folder over /usr/lib/jellyfin-ffmpeg.
+#
+# 1. Jellyfin 10.9 reads `ffmpeg -filters` with a pattern that expects three flag columns. ffmpeg 7 dropped the
+#    "command support" column, so 10.9 finds no filters on ffmpeg 7/8 and builds software pipelines. For that call
+#    the missing column is put back.
+# 2. If ffproxy.conf beside this script sets REMOTE=host:port, HLS transcodes are sent to that job server
+#    (mac-offload/macff.py), which runs them elsewhere and sends the segments back. If it doesn't answer, the job
+#    runs here.
+# Every other call runs the real ffmpeg with its arguments untouched.
+DIR=$(dirname "$0")
+REAL="$DIR/ffmpeg.real"
+REMOTE=
+[ -r "$DIR/ffproxy.conf" ] && . "$DIR/ffproxy.conf"
+
+hls=0
+prev=
+for a in "$@"; do
+    if [ "$a" = "-filters" ]; then
+        "$REAL" "$@" | sed -E 's/^ ([.A-Z])([.A-Z]) ([A-Za-z0-9_]+ )/ \1\2. \3/'
+        exit 0
+    fi
+    [ "$prev" = "-f" ] && [ "$a" = "hls" ] && hls=1
+    prev=$a
+done
+
+if [ "$hls" = 1 ] && [ -n "$REMOTE" ]; then
+    exec perl "$DIR/ffmpeg-remote.pl" "$REAL" "$REMOTE" "$@"
+fi
+exec "$REAL" "$@"
