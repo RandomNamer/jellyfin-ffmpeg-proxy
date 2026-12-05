@@ -17,25 +17,31 @@ so a different ffmpeg is a folder swap and a container restart; nothing in the i
    until its first subtitle. Only burning a graphical subtitle in needs them. With `PROBESIZE=100M` and
    `ANALYZEDURATION=10M` in `ffproxy.conf`, HLS transcodes that don't burn a graphical subtitle in get those values
    (the proxy notes it in the transcode log: `ffmpeg-proxy: probing with …`).
-3. **Offloading transcodes (optional, `mac-offload/`).** With `REMOTE=host:port` in `ffproxy.conf`, HLS transcodes go
-   to a job server on another machine (tested: a Mac Studio with VideoToolbox). It rewrites the QSV/VAAPI pipeline for
-   VideoToolbox and reads the same media library from its own mount. The segments come back in the connection the
-   proxy opened (the remote ffmpeg PUTs them to a receiver on the job server's loopback), and the proxy writes them
-   into Jellyfin's transcode folder, so Jellyfin serves them as usual. The remote side never connects out, which
-   matters on macOS: a LaunchAgent can't open LAN connections without a Local Network grant. The job's stderr streams back, and Jellyfin's stop
-   stops the remote job: on "q" the remote ffmpeg finishes the segment it is writing and the proxy exits when it has
-   (as a local ffmpeg would, so the next job never overlaps it); on a kill it stops at once. The job runs locally if
-   the job server doesn't connect within 2 s, doesn't accept the job within 6 s, or refuses it because it can't read
-   the input (for instance, the media share isn't mounted there).
+3. **Offloading transcodes (optional, `ffoffload`).** With `REMOTE=host:port` in `ffproxy.conf`, HLS transcodes go
+   to `ffoffload serve` on another machine (tested: a Mac Studio with VideoToolbox). It rewrites the QSV/VAAPI pipeline
+   for VideoToolbox and reads the same media library from its own mount. The segments come back in the connection the
+   proxy's `ffoffload run` opened (the remote ffmpeg PUTs them to a receiver on the server's loopback), and `run` writes
+   them into Jellyfin's transcode folder, so Jellyfin serves them as usual. The remote side never connects out. The
+   job's stderr streams back, and Jellyfin's stop stops the remote job: on "q" the remote ffmpeg finishes the segment
+   it is writing and `run` exits when it has (as a local ffmpeg would, so the next job never overlaps it); on a kill it
+   stops at once. The job runs locally if the server doesn't connect within 2 s, doesn't take the job within 6 s, or
+   refuses it because it can't read the input (for instance, the media share isn't mounted there).
 
 Every other call runs the real ffmpeg with its arguments untouched (`exec "$REAL" "$@"`).
 
 ## Install
 
+`ffoffload.go` is one Go file with no dependencies; build it once per platform:
+
+```
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o ffoffload ffoffload.go   # for the container
+go build -trimpath -o bin/ffoffload ffoffload.go                                                       # on the Mac
+```
+
 ```
 cp -a /usr/lib/jellyfin-ffmpeg/. /srv/jellyfin-ffmpeg/8.1.3/        # or the usr/lib/jellyfin-ffmpeg of a .deb
 mv /srv/jellyfin-ffmpeg/8.1.3/ffmpeg /srv/jellyfin-ffmpeg/8.1.3/ffmpeg.real
-install -m 755 ffmpeg ffmpeg-remote.pl /srv/jellyfin-ffmpeg/8.1.3/
+install -m 755 ffmpeg ffoffload /srv/jellyfin-ffmpeg/8.1.3/          # ffoffload only for the offload
 ln -sfn 8.1.3 /srv/jellyfin-ffmpeg/current
 docker run … -v /srv/jellyfin-ffmpeg/current:/usr/lib/jellyfin-ffmpeg:ro …
 ```
@@ -45,15 +51,23 @@ docker run … -v /srv/jellyfin-ffmpeg/current:/usr/lib/jellyfin-ffmpeg:ro …
 ```
 PROBESIZE=100M                     # smaller start-up probe, see above
 ANALYZEDURATION=10M
-REMOTE=192.168.50.99:8799          # the job server
+REMOTE=192.168.50.99:8799          # the ffoffload server
 ```
 
-The offload also needs `mac-offload/macff.py` on the remote machine, with a macOS jellyfin-ffmpeg (portable build)
-and the media library mounted at the path given with `--map`. One job server can serve several Jellyfins. On macOS,
-run it with an interpreter that already has access to network volumes (Privacy & Security → Files and Folders), or
-the first job waits on a privacy prompt; the server then refuses jobs whose input it can't read within 3 s, and they
-run locally. The job server doesn't authenticate: it
-accepts only the IPs given with `--allow`, so keep it on a trusted LAN.
+On the remote machine: a macOS jellyfin-ffmpeg (portable build) and the media library mounted at the path given with
+`-map`, then
+
+```
+bin/ffoffload serve -ffmpeg jellyfin-ffmpeg/ffmpeg -listen 192.168.50.99:8799 -allow 192.168.50.197 \
+    -map /medialibrary/=/Volumes/medialibrary/ -log ~/Library/Logs/jellyfin-offload/jobs.log
+```
+
+As a LaunchAgent, start it through `/bin/bash -c 'exec bin/ffoffload serve …'`: macOS then files its privacy grants
+(network volumes) under bash, so they are given once and hold across rebuilds; a rebuilt binary started directly would
+be asked again. Until the grant is given, the server refuses jobs whose input it can't read within 3 s, and they run
+locally. `ffoffload translate < args` prints the Mac command for NUL-separated Jellyfin arguments (a dry run). One
+server can serve several Jellyfins. It doesn't authenticate: it accepts only the IPs given with `-allow`, so keep it on
+a trusted LAN.
 
 ## History
 

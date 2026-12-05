@@ -3,3 +3,6 @@
 */tests/
 *.log
 mac-offload/jellyfin-ffmpeg/
+/bin/
+/jellyfin-ffmpeg/
+__pycache__/
