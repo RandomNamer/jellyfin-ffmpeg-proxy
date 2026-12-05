@@ -1,21 +1,23 @@
 # Job server on the Mac. Receives a Jellyfin 10.9 ffmpeg command (NUL-separated args) from ffmpeg-remote.pl,
-# rewrites its QSV/VAAPI pipeline for VideoToolbox, reads the media from the same library mounted here (--map), sends
-# the HLS output back to putrecv.py by HTTP PUT, and streams ffmpeg's stderr back as the response body, ending with
-# "__EXIT__ <code>". It refuses a job (503) whose input it can't open and read within 3 s (share not mounted or hung,
-# a macOS privacy prompt pending), so that the client runs it locally. When the client closes its side of the
-# connection (Jellyfin's "q"), ffmpeg is stopped with SIGINT, which finishes the segment being written like "q" does;
-# when the connection is lost, ffmpeg is killed.
+# rewrites its QSV/VAAPI pipeline for VideoToolbox, reads the media from the same library mounted here (--map), and
+# answers with one stream: ffmpeg's stderr line by line, the HLS files ffmpeg writes ("__FILE__ <name> <size>" and the
+# bytes, which the client writes into Jellyfin's transcode folder), and finally "__EXIT__ <code>". ffmpeg sends its
+# files by HTTP PUT to a receiver on 127.0.0.1 inside this server: the files travel back in the connection the client
+# opened, so nothing here connects out to the LAN (macOS blocks that for a LaunchAgent without a Local Network grant).
+# It refuses a job (503) whose input it can't open and read within 3 s (share not mounted or hung, a macOS privacy
+# prompt pending), so that the client runs it locally. When the client closes its side of the connection
+# (Jellyfin's "q"), ffmpeg is stopped with SIGINT, which finishes the segment being written like "q" does; when the
+# connection is lost, ffmpeg is killed.
 #
 #   python3 macff.py --ffmpeg ~/jellyfin-ffmpeg/ffmpeg --listen 192.168.50.99:8799 --allow 192.168.50.197 \
-#       --put http://192.168.50.197:8798/,http://192.168.50.197:8797/ --map /medialibrary/=/Volumes/medialibrary/
-#   (--put: the putrecv.py URLs a client may name in its X-Put header; the first is the default)
+#       --map /medialibrary/=/Volumes/medialibrary/
 #   python3 macff.py translate LOGFILE   # dry run: print the translated command of a Jellyfin transcode log
 import argparse, os, re, select, shlex, signal, socket, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 FF = os.path.join(HERE, 'ffmpeg')
-PUT = 'http://127.0.0.1:8798/'
-PUTS = {PUT}
+PUT = 'http://127.0.0.1:0/job/'  # set per job: the loopback receiver
+JOBS = {}
 SRC, DST = '/medialibrary/', '/Volumes/medialibrary/'
 ALLOW = set()
 LOG = os.path.join(HERE, 'macff.log')
@@ -118,6 +120,41 @@ def client_gone(sock):
     try: return sock.recv(1, socket.MSG_PEEK) == b''
     except OSError: return True
 
+class Job:
+    def __init__(self, wfile):
+        self.wfile, self.lock, self.alive, self.files = wfile, threading.Lock(), True, 0
+    def send(self, data):
+        with self.lock:
+            if not self.alive: raise OSError('client gone')
+            try: self.wfile.write(data); self.wfile.flush()
+            except OSError: self.alive = False; raise
+
+class Receiver(BaseHTTPRequestHandler):
+    # loopback only: ffmpeg's HLS output for job <id> arrives as PUT /<id>/<file name>
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *a): pass
+    def reply(self, code):
+        self.send_response(code); self.send_header('Content-Length', '0'); self.end_headers()
+    def do_PUT(self):
+        parts = self.path.split('?')[0].strip('/').split('/')
+        job = JOBS.get(parts[0]) if len(parts) == 2 else None
+        if 'chunked' in self.headers.get('Transfer-Encoding', ''):
+            chunks = []
+            while True:
+                n = int(self.rfile.readline().strip().split(b';')[0] or b'0', 16)
+                if n == 0: self.rfile.readline(); break
+                chunks.append(self.rfile.read(n)); self.rfile.readline()
+            data = b''.join(chunks)
+        else:
+            data = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        name = os.path.basename(parts[-1]) if parts else ''
+        if job is None or not re.fullmatch(r'[\w.-]+', name): return self.reply(404)
+        try: job.send(f'__FILE__ {name} {len(data)}\n'.encode() + data); job.files += 1
+        except OSError: return self.reply(410)
+        self.reply(201)
+    do_POST = do_PUT
+    def do_DELETE(self): self.reply(204)
+
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.0'
     def log_message(self, *a): pass
@@ -129,17 +166,17 @@ class H(BaseHTTPRequestHandler):
         if self.client_address[0] not in ALLOW: return self.refuse(403, 'client not allowed')
         body = self.rfile.read(int(self.headers['Content-Length']))
         a = [x.decode() for x in body.split(b'\0') if x]
-        put = (self.headers.get('X-Put') or PUT).rstrip('/') + '/'
-        if put not in PUTS: return self.refuse(403, f'PUT target {put} not allowed')
-        cmd = [FF, '-hide_banner', '-nostdin'] + translate(a, put)
+        jid = os.urandom(8).hex()
+        cmd = [FF, '-hide_banner', '-nostdin'] + translate(a, PUT.replace('/job/', f'/{jid}/'))
         for k, x in enumerate(cmd[:-1]):
             if x == '-i' and re.match(r'^(file:)?/', cmd[k + 1]):
                 path = re.sub(r'^file:', '', cmd[k + 1])
                 if not readable(path): return self.refuse(503, f'cannot read {path} within 3 s')
         if client_gone(self.connection): return log(f'\n=== {time.strftime("%H:%M:%S")} client left before start\n')
         t0 = time.time()
-        log(f'\n=== {time.strftime("%Y-%m-%d %H:%M:%S")} {self.client_address[0]} -> {put}\nIN : {shlex.join(a)}\nRUN: {shlex.join(cmd)}\n')
-        self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.end_headers(); self.wfile.flush()
+        log(f'\n=== {time.strftime("%Y-%m-%d %H:%M:%S")} {self.client_address[0]} job {jid}\nIN : {shlex.join(a)}\nRUN: {shlex.join(cmd)}\n')
+        self.send_response(200); self.send_header('Content-Type', 'application/octet-stream'); self.end_headers(); self.wfile.flush()
+        job = JOBS[jid] = Job(self.wfile)
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         how = []
         def watch():  # the client closes its side on Jellyfin's "q"
@@ -148,20 +185,23 @@ class H(BaseHTTPRequestHandler):
             except OSError: pass
             if p.poll() is None: how.append('q'); p.send_signal(signal.SIGINT)
         threading.Thread(target=watch, daemon=True).start()
-        buf = b''; alive = True
+        tail = b''; part = b''
         try:
             while True:
                 ch = p.stderr.read1(4096)
                 if not ch: break
-                buf = (buf + ch)[-8000:]
-                self.wfile.write(ch.replace(b'\r', b'\n')); self.wfile.flush()
+                tail = (tail + ch)[-8000:]
+                part += ch.replace(b'\r', b'\n')
+                if b'\n' in part:  # whole lines only, so that a file never lands inside a line
+                    cut = part.rindex(b'\n') + 1; job.send(part[:cut]); part = part[cut:]
+            if part: job.send(part + b'\n')
         except OSError:
-            alive = False; how.append('lost'); p.kill()
+            how.append('lost'); p.kill()
         rc = p.wait()
-        log(f'END rc={rc} {"/".join(how)} {time.time() - t0:.1f}s\n' + buf.decode(errors='replace')[-1500:] + '\n')
-        if alive:
-            try: self.wfile.write(f'\n__EXIT__ {rc}\n'.encode()); self.wfile.flush()
-            except OSError: pass
+        log(f'END rc={rc} {"/".join(how)} files={job.files} {time.time() - t0:.1f}s\n' + tail.decode(errors='replace')[-1500:] + '\n')
+        try: job.send(f'__EXIT__ {rc}\n'.encode())
+        except OSError: pass
+        job.alive = False; JOBS.pop(jid, None)
 
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'translate':  # dry run on a logged command
@@ -171,12 +211,14 @@ if __name__ == '__main__':
     ap.add_argument('--ffmpeg', default=FF, help='macOS jellyfin-ffmpeg (portable build)')
     ap.add_argument('--listen', default='127.0.0.1:8799')
     ap.add_argument('--allow', required=True, help='comma-separated client IPs (the Jellyfin host)')
-    ap.add_argument('--put', default=PUT, help='comma-separated putrecv.py URLs a client may send to; the first is the default')
     ap.add_argument('--map', default=SRC + '=' + DST, help='container media prefix=Mac media prefix')
     ap.add_argument('--log', default=LOG, help='job log (rotated at 20 MB)')
     o = ap.parse_args()
     FF, ALLOW = o.ffmpeg, set(o.allow.split(','))
-    PUTS = {u.rstrip('/') + '/' for u in o.put.split(',')}; PUT = o.put.split(',')[0].rstrip('/') + '/'
     SRC, DST = o.map.split('=', 1); LOG = o.log
+    rx = ThreadingHTTPServer(('127.0.0.1', 0), Receiver); rx.daemon_threads = True
+    PUT = f'http://127.0.0.1:{rx.server_address[1]}/job/'
+    threading.Thread(target=rx.serve_forever, daemon=True).start()
     host, port = o.listen.rsplit(':', 1)
-    ThreadingHTTPServer((host, int(port)), H).serve_forever()
+    srv = ThreadingHTTPServer((host, int(port)), H); srv.daemon_threads = True
+    srv.serve_forever()

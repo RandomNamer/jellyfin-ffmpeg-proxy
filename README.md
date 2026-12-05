@@ -19,8 +19,10 @@ so a different ffmpeg is a folder swap and a container restart; nothing in the i
    (the proxy notes it in the transcode log: `ffmpeg-proxy: probing with …`).
 3. **Offloading transcodes (optional, `mac-offload/`).** With `REMOTE=host:port` in `ffproxy.conf`, HLS transcodes go
    to a job server on another machine (tested: a Mac Studio with VideoToolbox). It rewrites the QSV/VAAPI pipeline for
-   VideoToolbox, reads the same media library from its own mount, and sends the segments back by HTTP into
-   Jellyfin's transcode folder, so Jellyfin serves them as usual. The job's stderr streams back, and Jellyfin's stop
+   VideoToolbox and reads the same media library from its own mount. The segments come back in the connection the
+   proxy opened (the remote ffmpeg PUTs them to a receiver on the job server's loopback), and the proxy writes them
+   into Jellyfin's transcode folder, so Jellyfin serves them as usual. The remote side never connects out, which
+   matters on macOS: a LaunchAgent can't open LAN connections without a Local Network grant. The job's stderr streams back, and Jellyfin's stop
    stops the remote job: on "q" the remote ffmpeg finishes the segment it is writing and the proxy exits when it has
    (as a local ffmpeg would, so the next job never overlaps it); on a kill it stops at once. The job runs locally if
    the job server doesn't connect within 2 s, doesn't accept the job within 6 s, or refuses it because it can't read
@@ -44,14 +46,14 @@ docker run … -v /srv/jellyfin-ffmpeg/current:/usr/lib/jellyfin-ffmpeg:ro …
 PROBESIZE=100M                     # smaller start-up probe, see above
 ANALYZEDURATION=10M
 REMOTE=192.168.50.99:8799          # the job server
-PUT=http://192.168.50.197:8798/    # this Jellyfin's putrecv.py
 ```
 
-The offload also needs `mac-offload/putrecv.py` running on the Jellyfin host with the host path of Jellyfin's
-transcode folder, and `mac-offload/macff.py` on the remote machine with a macOS jellyfin-ffmpeg (portable build) and
-the media library mounted. One job server can serve several Jellyfins: each names its own putrecv in `PUT`, and the
-server only sends to the URLs given with `--put`. Neither server authenticates:
-each accepts only the IPs given with `--allow`, so keep them on a trusted LAN.
+The offload also needs `mac-offload/macff.py` on the remote machine, with a macOS jellyfin-ffmpeg (portable build)
+and the media library mounted at the path given with `--map`. One job server can serve several Jellyfins. On macOS,
+run it with an interpreter that already has access to network volumes (Privacy & Security → Files and Folders), or
+the first job waits on a privacy prompt; the server then refuses jobs whose input it can't read within 3 s, and they
+run locally. The job server doesn't authenticate: it
+accepts only the IPs given with `--allow`, so keep it on a trusted LAN.
 
 ## History
 

@@ -10,13 +10,12 @@
 #    subtitle in needs them. If ffproxy.conf sets PROBESIZE / ANALYZEDURATION, an HLS transcode that doesn't burn a
 #    graphical subtitle in gets those values instead.
 # 3. If ffproxy.conf sets REMOTE=host:port, HLS transcodes are sent to that job server (mac-offload/macff.py), which
-#    runs them elsewhere and sends the segments to PUT (the putrecv.py of this Jellyfin). If it doesn't answer or
-#    can't take the job, the job runs here.
+#    runs them elsewhere and sends the segments back in the same connection; ffmpeg-remote.pl writes them into the
+#    transcode folder. If the server doesn't answer or can't take the job, the job runs here.
 # Every other call runs the real ffmpeg with its arguments untouched.
 DIR=$(dirname "$0")
 REAL="$DIR/ffmpeg.real"
 REMOTE=
-PUT=
 PROBESIZE=
 ANALYZEDURATION=
 [ -r "$DIR/ffproxy.conf" ] && . "$DIR/ffproxy.conf"
@@ -52,6 +51,6 @@ if [ "$hls" = 1 ] && [ "$gsub" = 0 ] && [ -n "$PROBESIZE$ANALYZEDURATION" ]; the
 fi
 
 if [ "$hls" = 1 ] && [ -n "$REMOTE" ]; then
-    exec perl "$DIR/ffmpeg-remote.pl" "$REAL" "$REMOTE" "$PUT" "$@"
+    exec perl "$DIR/ffmpeg-remote.pl" "$REAL" "$REMOTE" "$@"
 fi
 exec "$REAL" "$@"
