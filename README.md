@@ -12,11 +12,19 @@ so a different ffmpeg is a folder swap and a container restart; nothing in the i
    ffmpeg 7 dropped the "command support" column, so 10.9 finds no filters at all and builds software pipelines
    (CPU scaling, no GPU tone mapping or overlay). For that one call the proxy puts the missing column back, and 10.9
    detects the same decoders, encoders, filters and hwaccels as on ffmpeg 6.0.1.
-2. **Offloading transcodes (optional, `mac-offload/`).** With `REMOTE=host:port` in `ffproxy.conf`, HLS transcodes go
+2. **A smaller start-up probe (optional).** Jellyfin opens every input with `-analyzeduration 200M -probesize 1G`.
+   A file with PGS subtitles is then read up to 1 GB before the first frame, because a PGS track has no parameters
+   until its first subtitle. Only burning a graphical subtitle in needs them. With `PROBESIZE=100M` and
+   `ANALYZEDURATION=10M` in `ffproxy.conf`, HLS transcodes that don't burn a graphical subtitle in get those values
+   (the proxy notes it in the transcode log: `ffmpeg-proxy: probing with …`).
+3. **Offloading transcodes (optional, `mac-offload/`).** With `REMOTE=host:port` in `ffproxy.conf`, HLS transcodes go
    to a job server on another machine (tested: a Mac Studio with VideoToolbox). It rewrites the QSV/VAAPI pipeline for
    VideoToolbox, reads the same media library from its own mount, and sends the segments back by HTTP into
    Jellyfin's transcode folder, so Jellyfin serves them as usual. The job's stderr streams back, and Jellyfin's stop
-   ("q" or a signal) stops the remote job. If the job server doesn't answer within 2 s, the job runs locally.
+   stops the remote job: on "q" the remote ffmpeg finishes the segment it is writing and the proxy exits when it has
+   (as a local ffmpeg would, so the next job never overlaps it); on a kill it stops at once. The job runs locally if
+   the job server doesn't connect within 2 s, doesn't accept the job within 6 s, or refuses it because it can't read
+   the input (for instance, the media share isn't mounted there).
 
 Every other call runs the real ffmpeg with its arguments untouched (`exec "$REAL" "$@"`).
 
@@ -30,9 +38,19 @@ ln -sfn 8.1.3 /srv/jellyfin-ffmpeg/current
 docker run … -v /srv/jellyfin-ffmpeg/current:/usr/lib/jellyfin-ffmpeg:ro …
 ```
 
-The offload also needs `ffproxy.conf` (`REMOTE=192.168.50.99:8799`) in that folder, `mac-offload/putrecv.py` running
-on the Jellyfin host with the host path of Jellyfin's transcode folder, and `mac-offload/macff.py` on the remote
-machine with a macOS jellyfin-ffmpeg (portable build) and the media library mounted. Neither server authenticates:
+`ffproxy.conf` in that folder (all optional):
+
+```
+PROBESIZE=100M                     # smaller start-up probe, see above
+ANALYZEDURATION=10M
+REMOTE=192.168.50.99:8799          # the job server
+PUT=http://192.168.50.197:8798/    # this Jellyfin's putrecv.py
+```
+
+The offload also needs `mac-offload/putrecv.py` running on the Jellyfin host with the host path of Jellyfin's
+transcode folder, and `mac-offload/macff.py` on the remote machine with a macOS jellyfin-ffmpeg (portable build) and
+the media library mounted. One job server can serve several Jellyfins: each names its own putrecv in `PUT`, and the
+server only sends to the URLs given with `--put`. Neither server authenticates:
 each accepts only the IPs given with `--allow`, so keep them on a trusted LAN.
 
 ## History

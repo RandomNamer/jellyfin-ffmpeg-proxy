@@ -1,39 +1,70 @@
 #!/usr/bin/perl
 # Sends one ffmpeg job (its arguments, NUL-separated) to the job server and relays the job's stderr back, so that
-# Jellyfin sees an ordinary ffmpeg run. Jellyfin stops a job by writing "q" to stdin or by a signal; either one
-# closes the connection, and the server then stops the job. If the server doesn't answer within 2 s, the job runs
-# here. Usage: ffmpeg-remote.pl REAL_FFMPEG HOST:PORT ffmpeg-args...
-use strict; use warnings; use IO::Socket::INET; use IO::Select;
-my ($real, $remote, @args) = @ARGV;
+# Jellyfin sees an ordinary ffmpeg run. Usage: ffmpeg-remote.pl REAL_FFMPEG HOST:PORT PUT_URL ffmpeg-args...
+#
+# - The job runs here instead if the server doesn't connect within 2 s or doesn't accept the job within 6 s (it
+#   refuses one whose input it can't read).
+# - Jellyfin stops a job by writing "q" and killing it 5 s later. On "q" the request side of the connection is
+#   closed; the server stops ffmpeg as "q" would (it finishes the segment it's writing), and this script exits with
+#   ffmpeg's code when it has, so the next job starts after this one is over, as with a local ffmpeg.
+# - A kill or a lost connection stops the remote job at once.
+use strict; use warnings; use IO::Socket::INET; use IO::Select; use Socket qw(SHUT_WR);
+my ($real, $remote, $put, @args) = @ARGV;
+sub local_run { print STDERR "ffmpeg-proxy: $_[0], running locally\n"; exec($real, @args) or die "exec $real: $!"; }
+$SIG{PIPE} = 'IGNORE';
 my $s = IO::Socket::INET->new(PeerAddr => $remote, Proto => 'tcp', Timeout => 2);
-unless ($s) {
-    print STDERR "ffmpeg-proxy: job server $remote unreachable ($!), running locally\n";
-    exec($real, @args) or die "exec $real: $!";
+local_run("job server $remote unreachable ($!)") unless $s && $s->peername;
+my $body = join("\0", @args);
+my $req = "POST /run HTTP/1.0\r\nContent-Length: " . length($body) . "\r\n" . ($put ? "X-Put: $put\r\n" : '') . "\r\n" . $body;
+while (length $req) {
+    my $n = syswrite($s, $req);
+    local_run("job server $remote unreachable ($!)") unless $n;
+    substr($req, 0, $n) = '';
 }
 $SIG{TERM} = $SIG{INT} = sub { close($s); exit 255 };
-my $body = join("\0", @args);
-print $s "POST /run HTTP/1.0\r\nContent-Length: " . length($body) . "\r\n\r\n" . $body;
-my $sel = IO::Select->new($s, \*STDIN);
-my ($hdr, $buf, $rc) = (1, '', 1);
+
+# the status line and headers
+my $sel = IO::Select->new($s);
+my ($buf, $t0) = ('', time);
+while (index($buf, "\r\n\r\n") < 0) {
+    if (time - $t0 > 6) { close($s); local_run("job server $remote didn't accept the job within 6 s"); }
+    next unless $sel->can_read(1);
+    my $n = sysread($s, my $chunk, 8192);
+    local_run("job server $remote closed the connection") unless $n;
+    $buf .= $chunk;
+}
+my $p = index($buf, "\r\n\r\n");
+my ($status) = substr($buf, 0, $p) =~ m{^HTTP/\S+ (\d+)};
+if (!$status || $status != 200) {
+    while ($sel->can_read(1)) { my $n = sysread($s, my $more, 4096); last unless $n; $buf .= $more; }
+    my ($why) = substr($buf, $p + 4) =~ /^(.{0,200})/s;
+    close($s); local_run("job server $remote refused the job (" . ($status // '?') . ': ' . ($why // '') . ')');
+}
+$buf = substr($buf, $p + 4);
+
 $| = 1; select(STDERR); $| = 1;
+$sel->add(\*STDIN);
+my ($rc, $stop_at) = (1, 0);
 LOOP: while (1) {
-    for my $fh ($sel->can_read(1)) {
+    if ($stop_at && time > $stop_at) { close($s); exit 255 }
+    for my $fh ($sel->can_read(0.5)) {
         if ($fh == \*STDIN) {
             my $n = sysread(STDIN, my $in, 64);
-            if (!$n) { $sel->remove(\*STDIN); next; }
-            if ($in =~ /q/) { close($s); exit 255 }
+            if ($n && $in =~ /q/ && !$stop_at) { shutdown($s, SHUT_WR); $stop_at = time + 5; }
+            $sel->remove(\*STDIN) if !$n || $stop_at;
             next;
         }
         my $n = sysread($s, my $chunk, 8192);
         last LOOP unless $n;
         $buf .= $chunk;
-        if ($hdr) { my $p = index($buf, "\r\n\r\n"); next if $p < 0; $buf = substr($buf, $p + 4); $hdr = 0; }
-        while ((my $p = index($buf, "\n")) >= 0) {
-            my $line = substr($buf, 0, $p + 1); $buf = substr($buf, $p + 1);
+        while ((my $i = index($buf, "\n")) >= 0) {
+            my $line = substr($buf, 0, $i + 1); $buf = substr($buf, $i + 1);
             if ($line =~ /^__EXIT__ (-?\d+)/) { $rc = $1; next; }
             print STDERR $line;
         }
     }
 }
 print STDERR $buf if length $buf;
+# stopped by "q": the remote ffmpeg got SIGINT (exit 255); a local ffmpeg stopped by "q" exits 0
+exit(0) if $stop_at && $rc == 255;
 exit($rc < 0 ? 255 : $rc);

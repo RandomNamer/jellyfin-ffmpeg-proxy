@@ -2,3 +2,4 @@
 *.DS_Store
 */tests/
 *.log
+mac-offload/jellyfin-ffmpeg/

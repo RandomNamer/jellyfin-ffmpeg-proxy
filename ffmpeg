@@ -5,16 +5,24 @@
 # 1. Jellyfin 10.9 reads `ffmpeg -filters` with a pattern that expects three flag columns. ffmpeg 7 dropped the
 #    "command support" column, so 10.9 finds no filters on ffmpeg 7/8 and builds software pipelines. For that call
 #    the missing column is put back.
-# 2. If ffproxy.conf beside this script sets REMOTE=host:port, HLS transcodes are sent to that job server
-#    (mac-offload/macff.py), which runs them elsewhere and sends the segments back. If it doesn't answer, the job
-#    runs here.
+# 2. Jellyfin probes every input with -analyzeduration 200M -probesize 1G, so a file with PGS subtitles is read up to
+#    1 GB before the first frame (a PGS track has no parameters until its first subtitle). Only burning a graphical
+#    subtitle in needs them. If ffproxy.conf sets PROBESIZE / ANALYZEDURATION, an HLS transcode that doesn't burn a
+#    graphical subtitle in gets those values instead.
+# 3. If ffproxy.conf sets REMOTE=host:port, HLS transcodes are sent to that job server (mac-offload/macff.py), which
+#    runs them elsewhere and sends the segments to PUT (the putrecv.py of this Jellyfin). If it doesn't answer or
+#    can't take the job, the job runs here.
 # Every other call runs the real ffmpeg with its arguments untouched.
 DIR=$(dirname "$0")
 REAL="$DIR/ffmpeg.real"
 REMOTE=
+PUT=
+PROBESIZE=
+ANALYZEDURATION=
 [ -r "$DIR/ffproxy.conf" ] && . "$DIR/ffproxy.conf"
 
 hls=0
+gsub=0
 prev=
 for a in "$@"; do
     if [ "$a" = "-filters" ]; then
@@ -22,10 +30,28 @@ for a in "$@"; do
         exit 0
     fi
     [ "$prev" = "-f" ] && [ "$a" = "hls" ] && hls=1
+    # a graphical subtitle burn-in starts its graph with the subtitle stream: "[0:3]scale=…[sub];[0:0]…"
+    if [ "$prev" = "-filter_complex" ]; then
+        case "$a" in "["*"[sub]"*) gsub=1 ;; esac
+    fi
     prev=$a
 done
 
+if [ "$hls" = 1 ] && [ "$gsub" = 0 ] && [ -n "$PROBESIZE$ANALYZEDURATION" ]; then
+    prev=
+    for a in "$@"; do
+        shift
+        case "$prev" in
+            -probesize) [ -n "$PROBESIZE" ] && a=$PROBESIZE ;;
+            -analyzeduration) [ -n "$ANALYZEDURATION" ] && a=$ANALYZEDURATION ;;
+        esac
+        set -- "$@" "$a"
+        prev=$a
+    done
+    echo "ffmpeg-proxy: probing with -probesize ${PROBESIZE:-unchanged} -analyzeduration ${ANALYZEDURATION:-unchanged}" >&2
+fi
+
 if [ "$hls" = 1 ] && [ -n "$REMOTE" ]; then
-    exec perl "$DIR/ffmpeg-remote.pl" "$REAL" "$REMOTE" "$@"
+    exec perl "$DIR/ffmpeg-remote.pl" "$REAL" "$REMOTE" "$PUT" "$@"
 fi
 exec "$REAL" "$@"
