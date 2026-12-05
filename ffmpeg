@@ -9,7 +9,7 @@
 #    1 GB before the first frame (a PGS track has no parameters until its first subtitle). Only burning a graphical
 #    subtitle in needs them. If ffproxy.conf sets PROBESIZE / ANALYZEDURATION, an HLS transcode that doesn't burn a
 #    graphical subtitle in gets those values instead.
-# 3. If ffproxy.conf sets REMOTE=host:port, HLS transcodes are sent to that ffoffload server (ffoffload.go), which
+# 3. If ffproxy.conf sets REMOTE=host:port, HLS transcodes are sent to that ffoffload server (ffoffload.c), which
 #    runs them elsewhere and sends the segments back in the same connection; "ffoffload run" writes them into the
 #    transcode folder. If the server doesn't answer or can't take the job, the job runs here.
 # Every other call runs the real ffmpeg with its arguments untouched.

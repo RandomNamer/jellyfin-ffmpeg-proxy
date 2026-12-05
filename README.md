@@ -17,7 +17,7 @@ so a different ffmpeg is a folder swap and a container restart; nothing in the i
    until its first subtitle. Only burning a graphical subtitle in needs them. With `PROBESIZE=100M` and
    `ANALYZEDURATION=10M` in `ffproxy.conf`, HLS transcodes that don't burn a graphical subtitle in get those values
    (the proxy notes it in the transcode log: `ffmpeg-proxy: probing with …`).
-3. **Offloading transcodes (optional, `ffoffload`).** With `REMOTE=host:port` in `ffproxy.conf`, HLS transcodes go
+3. **Offloading transcodes (optional, `ffoffload.c`).** With `REMOTE=host:port` in `ffproxy.conf`, HLS transcodes go
    to `ffoffload serve` on another machine (tested: a Mac Studio with VideoToolbox). It rewrites the QSV/VAAPI pipeline
    for VideoToolbox and reads the same media library from its own mount. The segments come back in the connection the
    proxy's `ffoffload run` opened (the remote ffmpeg PUTs them to a receiver on the server's loopback), and `run` writes
@@ -31,11 +31,11 @@ Every other call runs the real ffmpeg with its arguments untouched (`exec "$REAL
 
 ## Install
 
-`ffoffload.go` is one Go file with no dependencies; build it once per platform:
+`ffoffload.c` is one C file (POSIX, pthreads, nothing else); build it once per platform:
 
 ```
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o ffoffload ffoffload.go   # for the container
-go build -trimpath -o bin/ffoffload ffoffload.go                                                       # on the Mac
+gcc -O2 -static -o ffoffload ffoffload.c -lpthread        # for the container (static: any glibc in the image)
+cc -O2 -o bin/ffoffload ffoffload.c -lpthread              # on the Mac
 ```
 
 ```
