@@ -2,8 +2,9 @@
 # rewrites its QSV/VAAPI pipeline for VideoToolbox, reads the media from the same library mounted here (--map), sends
 # the HLS output back to putrecv.py by HTTP PUT, and streams ffmpeg's stderr back as the response body, ending with
 # "__EXIT__ <code>". It refuses a job (503) whose input it can't open and read within 3 s (share not mounted or hung,
-# a macOS privacy prompt pending), so that the client runs it locally. When the client closes its side of the connection (Jellyfin's "q"), ffmpeg is stopped with SIGINT, which finishes the segment
-# being written like "q" does; when the connection is lost, ffmpeg is killed.
+# a macOS privacy prompt pending), so that the client runs it locally. When the client closes its side of the
+# connection (Jellyfin's "q"), ffmpeg is stopped with SIGINT, which finishes the segment being written like "q" does;
+# when the connection is lost, ffmpeg is killed.
 #
 #   python3 macff.py --ffmpeg ~/jellyfin-ffmpeg/ffmpeg --listen 192.168.50.99:8799 --allow 192.168.50.197 \
 #       --put http://192.168.50.197:8798/,http://192.168.50.197:8797/ --map /medialibrary/=/Volumes/medialibrary/
