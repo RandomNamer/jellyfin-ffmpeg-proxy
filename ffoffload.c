@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -66,11 +67,29 @@ static int ends(const char *s, const char *p) {
 	return a >= b && strcmp(s + a - b, p) == 0;
 }
 
-typedef struct { char *p; size_t n, cap; } buf; /* growable bytes, always NUL-terminated */
+/* growable bytes, always NUL-terminated. With map set the bytes live in their own pages, which bfree gives back to the
+ * system at once; malloc would keep a freed segment-sized block cached in the process. */
+typedef struct { char *p; size_t n, cap; int map; } buf;
 static void bput(buf *b, const void *d, size_t n) {
-	if (b->n + n + 1 > b->cap) b->p = xrealloc(b->p, b->cap = (b->n + n + 1) * 2);
+	if (b->n + n + 1 > b->cap) {
+		size_t cap = (b->n + n + 1) * 2;
+		if (b->map) {
+			char *p = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+			if (p == MAP_FAILED) { perror("ffoffload"); exit(1); }
+			if (b->p) memcpy(p, b->p, b->n), munmap(b->p, b->cap);
+			b->p = p;
+		} else {
+			b->p = xrealloc(b->p, cap);
+		}
+		b->cap = cap;
+	}
 	memcpy(b->p + b->n, d, n);
 	b->p[b->n += n] = 0;
+}
+static void bfree(buf *b) {
+	if (b->map && b->p) munmap(b->p, b->cap);
+	else if (!b->map) free(b->p);
+	*b = (buf){.map = b->map};
 }
 static void bputs(buf *b, const char *s) { bput(b, s, strlen(s)); }
 static char *bstr(buf *b) { /* the string, owned by the caller */
@@ -734,7 +753,7 @@ static void *rx_conn(void *arg) {
 		}
 		if (!h) break;
 		free(h);
-		buf body = {0};
+		buf body = {.map = 1};
 		if (chunked) {
 			for (;;) {
 				char *l = rd_line(r);
@@ -755,7 +774,7 @@ static void *rx_conn(void *arg) {
 			bad = 1;
 		}
 		if (bad) {
-			free(body.p);
+			bfree(&body);
 			break;
 		}
 		int code = 204;
@@ -775,7 +794,7 @@ static void *rx_conn(void *arg) {
 				job_put(j);
 			}
 		}
-		free(body.p);
+		bfree(&body);
 		char resp[96];
 		int n = snprintf(resp, sizeof resp, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\n\r\n", code,
 			code == 201 ? "Created" : code == 204 ? "No Content" : code == 404 ? "Not Found" : "Gone");
