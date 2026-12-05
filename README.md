@@ -8,10 +8,11 @@ so a different ffmpeg is a folder swap and a container restart; nothing in the i
 
 ## What it does
 
-1. **Jellyfin 10.9 on ffmpeg 7/8.** 10.9 reads `ffmpeg -filters` with a pattern that expects three flag columns.
-   ffmpeg 7 dropped the "command support" column, so 10.9 finds no filters at all and builds software pipelines
-   (CPU scaling, no GPU tone mapping or overlay). For that one call the proxy puts the missing column back, and 10.9
-   detects the same decoders, encoders, filters and hwaccels as on ffmpeg 6.0.1.
+1. **Jellyfin on ffmpeg 8.** Jellyfin 10.9 and 10.11 read `ffmpeg -filters` with a pattern that expects three flag
+   columns. ffmpeg 8 dropped the "command support" column (jellyfin-ffmpeg 7.1 still prints it), so Jellyfin finds no
+   filters at all and builds software pipelines (CPU scaling, no GPU tone mapping or overlay). For that one call the
+   proxy puts the missing column back, and Jellyfin detects the same decoders, encoders, filters and hwaccels as on
+   its own ffmpeg.
 2. **A smaller start-up probe (optional).** Jellyfin opens every input with `-analyzeduration 200M -probesize 1G`.
    A file with PGS subtitles is then read up to 1 GB before the first frame, because a PGS track has no parameters
    until its first subtitle. Only burning a graphical subtitle in needs them. With `PROBESIZE=100M` and
@@ -22,10 +23,15 @@ so a different ffmpeg is a folder swap and a container restart; nothing in the i
    for VideoToolbox and reads the same media library from its own mount. The segments come back in the connection the
    proxy's `ffoffload run` opened (the remote ffmpeg PUTs them to a receiver on the server's loopback), and `run` writes
    them into Jellyfin's transcode folder, so Jellyfin serves them as usual. The remote side never connects out. The
-   job's stderr streams back, and Jellyfin's stop stops the remote job: on "q" the remote ffmpeg finishes the segment
-   it is writing and `run` exits when it has (as a local ffmpeg would, so the next job never overlaps it); on a kill it
-   stops at once. The job runs locally if the server doesn't connect within 2 s, doesn't take the job within 6 s, or
-   refuses it because it can't read the input (for instance, the media share isn't mounted there).
+   job's stderr streams back. On Jellyfin's stop ("q") `run` exits at once and the server kills its ffmpeg (Jellyfin
+   deletes the job's files anyway).
+
+   The job runs locally instead when:
+   - the server doesn't connect within 2 s or doesn't take the job within 6 s;
+   - the server refuses it: the translated command still has a QSV, VAAPI or OpenCL piece (e.g. 10.11's VPP tone
+     mapping), or a file it reads doesn't open within 3 s (outside the mapped library, such as 10.11's extracted
+     subtitles in `/config/data/subtitles`, the share not mounted, a privacy prompt pending);
+   - the remote ffmpeg fails before sending any file (an input VideoToolbox can't handle, anything unforeseen).
 
 Every other call runs the real ffmpeg with its arguments untouched (`exec "$REAL" "$@"`).
 
@@ -60,6 +66,12 @@ On the remote machine: a macOS jellyfin-ffmpeg (portable build) and the media li
 ```
 bin/ffoffload serve -ffmpeg jellyfin-ffmpeg/ffmpeg -listen 192.168.50.99:8799 -allow 192.168.50.197 \
     -map /medialibrary/=/Volumes/medialibrary/ -log ~/Library/Logs/jellyfin-offload/jobs.log
+```
+
+`-map` can be given once per container prefix (Jellyfins that mount the library at different paths):
+
+```
+    -map /medialibrary/=/Volumes/medialibrary/ -map /media/=/Volumes/medialibrary/
 ```
 
 As a LaunchAgent, start it through `/bin/bash -c 'exec bin/ffoffload serve …'`: macOS then files its privacy grants

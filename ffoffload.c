@@ -10,13 +10,15 @@
  * sets REMOTE). It sends the job's arguments to serve and plays back what comes back, so that Jellyfin sees an
  * ordinary ffmpeg: ffmpeg's stderr on stderr, and the HLS files written into the playlist's folder, each as
  * NAME.part renamed when complete. If the server can't be reached within 2 s or doesn't take the job within 6 s, the
- * real ffmpeg runs here instead. Jellyfin stops ffmpeg by writing "q" and kills it 5 s later: on "q" run closes its
- * sending side, and serve stops its ffmpeg with SIGINT, which, like "q", finishes the segment being written.
+ * real ffmpeg runs here instead, and also when the remote ffmpeg fails before sending any file. Jellyfin stops ffmpeg
+ * by writing "q": run then exits at once and the server kills its ffmpeg (Jellyfin deletes the job's files anyway).
  *
  * serve (on the Mac) rewrites the QSV/VAAPI pipeline for VideoToolbox, reads the media from the same library mounted
- * here (-map), and runs ffmpeg with its HLS output going by HTTP PUT to a receiver on 127.0.0.1 inside this process;
- * the files go back in the connection the client opened, so nothing here connects out. It refuses a job whose input
- * it can't open and read within 3 s (share not mounted or hung, a privacy prompt pending): the client then runs it.
+ * here (-map, once per container prefix), and runs ffmpeg with its HLS output going by HTTP PUT to a receiver on
+ * 127.0.0.1 inside this process; the files go back in the connection the client opened, so nothing here connects
+ * out. It refuses a job (the client then runs it) when the translated command still uses QSV, VAAPI or OpenCL, or
+ * when a file the command reads (inputs, subtitle files) can't be opened and read within 3 s: outside the mapped
+ * library, share not mounted or hung, a privacy prompt pending.
  *
  * Protocol, one TCP connection per job. Client: "FFOFFLOAD1 <n>\n" and n bytes, the arguments NUL-separated.
  * Server: "OK\n" or "NO <reason>\n"; after OK a stream of ffmpeg's stderr lines, "__FILE__ <name> <size>\n" followed
@@ -167,9 +169,23 @@ static char *quote_all(vec *a) { /* for logs: a shell-quoted command line */
 	return bstr(&b);
 }
 
-/* ---- translation of Jellyfin 10.9's QSV/VAAPI command for VideoToolbox ---- */
+/* ---- translation of Jellyfin's QSV/VAAPI command (10.9, 10.11) for VideoToolbox ---- */
 
-static const char *src_prefix = "/medialibrary/", *dst_prefix = "/Volumes/medialibrary/";
+#define MAXMAP 8
+static const char *map_src[MAXMAP] = {"/medialibrary/"}, *map_dst[MAXMAP] = {"/Volumes/medialibrary/"};
+static int nmap = 1;
+
+/* the Mac path for a container path, or NULL when no -map covers it */
+static char *map_path(const char *p) {
+	for (int i = 0; i < nmap; i++)
+		if (starts(p, map_src[i])) {
+			buf b = {0};
+			bputs(&b, map_dst[i]);
+			bputs(&b, p + strlen(map_src[i]));
+			return bstr(&b);
+		}
+	return NULL;
+}
 
 /* split s at sep outside single quotes; a backslash escapes the next character */
 static vec split_top(const char *s, char sep) {
@@ -296,11 +312,15 @@ static char *xfilter(const char *f) {
 			s = q + 1;
 		}
 		bputs(&b, s);
-		char *nofonts = bstr(&b), from[512], to[512];
-		snprintf(from, sizeof from, "f='%s", src_prefix);
-		snprintf(to, sizeof to, "f='%s", dst_prefix);
-		nb = replace_all(nofonts, from, to);
-		free(nofonts);
+		nb = bstr(&b);
+		for (int m = 0; m < nmap; m++) {
+			char from[512], to[512], *t;
+			snprintf(from, sizeof from, "f='%s", map_src[m]);
+			snprintf(to, sizeof to, "f='%s", map_dst[m]);
+			t = replace_all(nb, from, to);
+			free(nb);
+			nb = t;
+		}
 	}
 	if (nb) {
 		free(body);
@@ -395,14 +415,11 @@ static vec translate(vec *in, const char *put) {
 			i++;
 		} else if (!strcmp(x, "-i") && y) {
 			const char *p = starts(y, "file:") ? y + 5 : y;
+			char *m = map_path(p);
 			buf b = {0};
-			if (starts(p, src_prefix)) {
-				bput(&b, y, p - y);
-				bputs(&b, dst_prefix);
-				bputs(&b, p + strlen(src_prefix));
-			} else {
-				bputs(&b, y);
-			}
+			bput(&b, y, p - y);
+			bputs(&b, m ? m : p);
+			free(m);
 			vpush(&out, xstrdup("-i"));
 			vpush(&out, bstr(&b));
 			i++;
@@ -514,26 +531,21 @@ static int run(const char *real, const char *remote, int argc, char **args) {
 
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
-	int rc = 1, stopped = 0, fh = -1;
-	double stop_at = 0;
+	int rc = 1, fh = -1, files = 0;
 	long long left = 0;
 	char path[4400] = "", part[4500] = "";
 	struct pollfd pf[2] = {{s, POLLIN, 0}, {0, POLLIN, 0}};
 	int nfds = 2;
 	for (;;) {
-		if (stopped && now() > stop_at) { /* Jellyfin kills us now anyway */
-			if (fh >= 0) close(fh), unlink(part);
-			_exit(255);
-		}
-		if (poll(pf, nfds, 500) < 0 && errno != EINTR) break;
+		if (poll(pf, nfds, -1) < 0 && errno != EINTR) break;
 		if (nfds == 2 && pf[1].revents) {
 			ssize_t n = read(0, chunk, 64);
-			if (n > 0 && memchr(chunk, 'q', n) && !stopped) {
-				shutdown(s, SHUT_WR);
-				stopped = 1;
-				stop_at = now() + 5;
+			if (n > 0 && memchr(chunk, 'q', n)) { /* Jellyfin's stop: the server kills its ffmpeg when we hang up */
+				close(s);
+				if (fh >= 0) close(fh), unlink(part);
+				_exit(0);
 			}
-			if (n <= 0 || stopped) nfds = 1;
+			if (n <= 0) nfds = 1;
 		}
 		if (!pf[0].revents) continue;
 		ssize_t n = read(s, chunk, sizeof chunk);
@@ -548,7 +560,7 @@ static int run(const char *real, const char *remote, int argc, char **args) {
 					_exit(1);
 				}
 				off += k;
-				if ((left -= k) == 0) close(fh), fh = -1, rename(part, path);
+				if ((left -= k) == 0) close(fh), fh = -1, rename(part, path), files++;
 				continue;
 			}
 			char *e = memchr(in.p + off, '\n', in.n - off);
@@ -563,7 +575,7 @@ static int run(const char *real, const char *remote, int argc, char **args) {
 					fprintf(stderr, "ffmpeg-proxy: write %s: %s\n", part, strerror(errno));
 					_exit(1);
 				}
-				if ((left = size) == 0) close(fh), fh = -1, rename(part, path);
+				if ((left = size) == 0) close(fh), fh = -1, rename(part, path), files++;
 			} else if (starts(line, "__EXIT__ ")) {
 				rc = atoi(line + 9);
 			} else {
@@ -578,8 +590,9 @@ static int run(const char *real, const char *remote, int argc, char **args) {
 	if (in.n && fh < 0) write_all(2, in.p, in.n);
 	if (fh >= 0) close(fh), unlink(part); /* cut off mid-file: drop the partial file */
 	free(in.p);
+	if (rc != 0 && files == 0) /* nothing reached Jellyfin yet, so the job can still run here */
+		local_run(ev, "the job server's ffmpeg failed (exit %d) before sending any file", rc);
 	free(ev);
-	if (stopped && rc == 255) return 0;   /* the remote ffmpeg got SIGINT; a local one stopped by "q" exits 0 */
 	return rc < 0 ? 255 : rc;
 }
 
@@ -841,29 +854,71 @@ static int readable(const char *path, int secs) {
 	return ok;
 }
 
-typedef struct { job *j; pid_t pid; pthread_mutex_t mu; int exited, q; } watch;
-static void *watch_client(void *arg) { /* the client closes its side on Jellyfin's "q", or the connection is lost */
+typedef struct { job *j; pid_t pid; pthread_mutex_t mu; int exited, stopped; } watch;
+static void *watch_client(void *arg) { /* the client hangs up on Jellyfin's "q", or the connection is lost */
 	watch *w = arg;
 	char tmp[256];
 	ssize_t n;
 	while ((n = read(w->j->fd, tmp, sizeof tmp)) > 0 || (n < 0 && errno == EINTR)) {}
 	pthread_mutex_lock(&w->mu);
 	if (!w->exited) {
-		w->q = 1;
-		kill(w->pid, SIGINT);
+		w->stopped = 1;
+		kill(w->pid, SIGKILL);
 	}
-	pthread_mutex_unlock(&w->mu);
-	for (int i = 0; i < 80; i++) { /* SIGINT finishes the segment; give it 8 s */
-		usleep(100000);
-		pthread_mutex_lock(&w->mu);
-		int ex = w->exited;
-		pthread_mutex_unlock(&w->mu);
-		if (ex) return NULL;
-	}
-	pthread_mutex_lock(&w->mu);
-	if (!w->exited) kill(w->pid, SIGKILL);
 	pthread_mutex_unlock(&w->mu);
 	return NULL;
+}
+
+/* why this server can't run the translated command, or NULL: a QSV/VAAPI/OpenCL piece left untranslated, or a file
+   it reads (an input, a subtitle file) that doesn't open within 3 s */
+static int is_path_opt(const char *o) {
+	return !strcmp(o, "-i") || !strcmp(o, "-y") || !strcmp(o, "-hls_segment_filename") || !strcmp(o, "-hls_fmp4_init_filename");
+}
+static char *cannot_take(vec *cmd) {
+	vec files = {0};
+	char *why = NULL;
+	for (size_t i = 1; i < cmd->n && !why; i++) {
+		const char *a = cmd->v[i];
+		if (is_path_opt(cmd->v[i - 1])) {
+			if (!strcmp(cmd->v[i - 1], "-i")) vpush(&files, xstrdup(starts(a, "file:") ? a + 5 : a));
+			continue;
+		}
+		buf bare = {0}; /* the argument without its quoted parts (subtitle file names) */
+		for (const char *c = a; *c; c++) {
+			if (*c != '\'' ) { bput(&bare, c, 1); continue; }
+			const char *e = c + 1;
+			while (*e && *e != '\'') e += (*e == '\\' && e[1]) ? 2 : 1;
+			if (c > a + 1 && c[-1] == '=' && c[-2] == 'f' && (c == a + 2 || strchr(",:=", c[-3]))) {
+				buf f = {0}; /* f='…' of a subtitles filter */
+				for (const char *q = c + 1; q < e; q++) {
+					if (*q == '\\' && q + 1 < e) q++;
+					bput(&f, q, 1);
+				}
+				vpush(&files, bstr(&f));
+			}
+			if (!*e) break;
+			c = e;
+		}
+		const char *hw[] = {"qsv", "vaapi", "opencl", NULL};
+		for (int h = 0; hw[h] && !why; h++)
+			if (bare.p && strstr(bare.p, hw[h])) {
+				buf w = {0};
+				bputs(&w, "cannot translate ");
+				bput(&w, a, strlen(a) > 120 ? 120 : strlen(a));
+				why = bstr(&w);
+			}
+		free(bare.p);
+	}
+	for (size_t i = 0; i < files.n && !why; i++) {
+		if (files.v[i][0] == '/' && readable(files.v[i], 3)) continue;
+		buf w = {0};
+		bputs(&w, "cannot read ");
+		bputs(&w, files.v[i]);
+		bputs(&w, " within 3 s");
+		why = bstr(&w);
+	}
+	vfree(&files);
+	return why;
 }
 
 typedef struct { int fd; char ip[64]; } conn;
@@ -918,17 +973,11 @@ static void *handle(void *arg) {
 	vpush(&cmd, xstrdup("-hide_banner"));
 	vpush(&cmd, xstrdup("-nostdin"));
 	for (size_t i = 0; i < tr.n; i++) vpush(&cmd, xstrdup(tr.v[i]));
-	for (size_t i = 0; i + 1 < cmd.n; i++) {
-		const char *p = cmd.v[i + 1];
-		if (strcmp(cmd.v[i], "-i")) continue;
-		if (starts(p, "file:")) p += 5;
-		if (*p != '/' || readable(p, 3)) continue;
-		buf why = {0};
-		bputs(&why, "cannot read ");
-		bputs(&why, p);
-		bputs(&why, " within 3 s");
-		refuse(fd, ip, why.p);
-		free(why.p);
+	char *why = cannot_take(&cmd);
+	if (why) {
+		refuse(fd, ip, why);
+		free(why);
+		pthread_mutex_destroy(&j->mu);
 		free(j);
 		j = NULL;
 		goto out;
@@ -1016,7 +1065,7 @@ static void *handle(void *arg) {
 	int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 	const char *t = tail.p ? tail.p : "";
 	if (strlen(t) > 1500) t += strlen(t) - 1500;
-	logf_("END rc=%d %s%s%s files=%d %.1fs\n%s\n", rc, lost ? "lost" : "", lost && w.q ? "/" : "", w.q ? "q" : "",
+	logf_("END rc=%d %s files=%d %.1fs\n%s\n", rc, w.stopped ? "stopped by the client" : lost ? "client lost" : "",
 		j->files, now() - t0, t);
 	char ex[32];
 	job_send(j, ex, snprintf(ex, sizeof ex, "__EXIT__ %d\n", rc), NULL, 0, 0);
@@ -1055,27 +1104,28 @@ static int listen_on(const char *addr) {
 }
 
 static int serve(int argc, char **argv) {
-	const char *listen_addr = "127.0.0.1:8799", *allow = "", *map = NULL;
+	const char *listen_addr = "127.0.0.1:8799", *allow = "";
+	int maps = 0;
 	for (int i = 0; i + 1 < argc; i += 2) {
 		const char *f = argv[i] + (starts(argv[i], "--") ? 2 : 1), *v = argv[i + 1];
 		if (!strcmp(f, "ffmpeg")) ffmpeg_path = v;
 		else if (!strcmp(f, "listen")) listen_addr = v;
 		else if (!strcmp(f, "allow")) allow = v;
-		else if (!strcmp(f, "map")) map = v;
+		else if (!strcmp(f, "map")) { /* SRC=DST, once per container prefix; the first replaces the default */
+			const char *eq = strchr(v, '=');
+			if (!eq || maps == MAXMAP) {
+				fprintf(stderr, "ffoffload serve: -map wants SRC=DST (at most %d)\n", MAXMAP);
+				return 2;
+			}
+			map_src[maps] = xstrndup(v, eq - v);
+			map_dst[maps++] = eq + 1;
+			nmap = maps;
+		}
 		else if (!strcmp(f, "log")) log_path = v;
 		else {
 			fprintf(stderr, "ffoffload serve: unknown flag %s\n", argv[i]);
 			return 2;
 		}
-	}
-	if (map) {
-		const char *eq = strchr(map, '=');
-		if (!eq) {
-			fprintf(stderr, "ffoffload serve: -map wants SRC=DST\n");
-			return 2;
-		}
-		src_prefix = xstrndup(map, eq - map);
-		dst_prefix = eq + 1;
 	}
 	if (!*allow) {
 		fprintf(stderr, "ffoffload serve: -allow is required\n");
@@ -1089,7 +1139,8 @@ static int serve(int argc, char **argv) {
 	snprintf(put_base, sizeof put_base, "http://127.0.0.1:%d/", ntohs(sa.sin_port));
 	spawn_detached(rx_loop, (void *)(intptr_t)rx);
 	int ln = listen_on(listen_addr);
-	logf_("ffoffload listening on %s, ffmpeg %s, %s -> %s\n", listen_addr, ffmpeg_path, src_prefix, dst_prefix);
+	for (int i = 0; i < nmap; i++) logf_("map %s -> %s\n", map_src[i], map_dst[i]);
+	logf_("ffoffload listening on %s, ffmpeg %s\n", listen_addr, ffmpeg_path);
 	for (;;) {
 		struct sockaddr_in peer;
 		socklen_t pl = sizeof peer;

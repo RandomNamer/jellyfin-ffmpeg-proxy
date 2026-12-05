@@ -2,8 +2,8 @@
 # jellyfin-ffmpeg-proxy: stands in for Jellyfin's ffmpeg. Put it in a copy of the jellyfin-ffmpeg folder as
 # "ffmpeg", rename the real binary to "ffmpeg.real", and bind-mount the folder over /usr/lib/jellyfin-ffmpeg.
 #
-# 1. Jellyfin 10.9 reads `ffmpeg -filters` with a pattern that expects three flag columns. ffmpeg 7 dropped the
-#    "command support" column, so 10.9 finds no filters on ffmpeg 7/8 and builds software pipelines. For that call
+# 1. Jellyfin (10.9 and 10.11) reads `ffmpeg -filters` with a pattern that expects three flag columns. ffmpeg 8
+#    dropped the "command support" column, so Jellyfin finds no filters on ffmpeg 8 and builds software pipelines. For that call
 #    the missing column is put back.
 # 2. Jellyfin probes every input with -analyzeduration 200M -probesize 1G, so a file with PGS subtitles is read up to
 #    1 GB before the first frame (a PGS track has no parameters until its first subtitle). Only burning a graphical
