@@ -1,8 +1,8 @@
 # Job server on the Mac. Receives a Jellyfin 10.9 ffmpeg command (NUL-separated args) from ffmpeg-remote.pl,
 # rewrites its QSV/VAAPI pipeline for VideoToolbox, reads the media from the same library mounted here (--map), sends
 # the HLS output back to putrecv.py by HTTP PUT, and streams ffmpeg's stderr back as the response body, ending with
-# "__EXIT__ <code>". It refuses a job (503) whose input it can't read, so that the client runs it locally. When the
-# client closes its side of the connection (Jellyfin's "q"), ffmpeg is stopped with SIGINT, which finishes the segment
+# "__EXIT__ <code>". It refuses a job (503) whose input it can't open and read within 3 s (share not mounted or hung,
+# a macOS privacy prompt pending), so that the client runs it locally. When the client closes its side of the connection (Jellyfin's "q"), ffmpeg is stopped with SIGINT, which finishes the segment
 # being written like "q" does; when the connection is lost, ffmpeg is killed.
 #
 #   python3 macff.py --ffmpeg ~/jellyfin-ffmpeg/ffmpeg --listen 192.168.50.99:8799 --allow 192.168.50.197 \
@@ -100,6 +100,17 @@ def log(text):
     except OSError: pass
     with open(LOG, 'a') as lf: lf.write(text)
 
+def readable(path, timeout=3):
+    # open and read the input with a time limit: a hung share or a pending macOS privacy prompt blocks open()
+    ok = []
+    def t():
+        try:
+            with open(path, 'rb') as f: f.read(1)
+            ok.append(True)
+        except OSError: ok.append(False)
+    th = threading.Thread(target=t, daemon=True); th.start(); th.join(timeout)
+    return bool(ok and ok[0])
+
 def client_gone(sock):
     r, _, _ = select.select([sock], [], [], 0)
     if not r: return False
@@ -123,7 +134,7 @@ class H(BaseHTTPRequestHandler):
         for k, x in enumerate(cmd[:-1]):
             if x == '-i' and re.match(r'^(file:)?/', cmd[k + 1]):
                 path = re.sub(r'^file:', '', cmd[k + 1])
-                if not os.path.exists(path): return self.refuse(503, f'cannot read {path}')
+                if not readable(path): return self.refuse(503, f'cannot read {path} within 3 s')
         if client_gone(self.connection): return log(f'\n=== {time.strftime("%H:%M:%S")} client left before start\n')
         t0 = time.time()
         log(f'\n=== {time.strftime("%Y-%m-%d %H:%M:%S")} {self.client_address[0]} -> {put}\nIN : {shlex.join(a)}\nRUN: {shlex.join(cmd)}\n')
