@@ -11,7 +11,8 @@
 #    graphical subtitle in gets those values instead.
 # 3. If ffproxy.conf sets REMOTE=host:port, HLS transcodes are sent to that ffoffload server (ffoffload.c), which
 #    runs them elsewhere and sends the segments back in the same connection; "ffoffload run" writes them into the
-#    transcode folder. If the server doesn't answer or can't take the job, the job runs here.
+#    transcode folder. If the server doesn't answer or can't take the job, the job runs here. A remux (the video copied,
+#    "-codec:v:0 copy") always runs here: it costs this machine next to nothing.
 # Every other call runs the real ffmpeg with its arguments untouched.
 DIR=$(dirname "$0")
 REAL="$DIR/ffmpeg.real"
@@ -22,6 +23,7 @@ ANALYZEDURATION=
 
 hls=0
 gsub=0
+vcopy=0
 prev=
 for a in "$@"; do
     if [ "$a" = "-filters" ]; then
@@ -29,6 +31,7 @@ for a in "$@"; do
         exit 0
     fi
     [ "$prev" = "-f" ] && [ "$a" = "hls" ] && hls=1
+    [ "$prev" = "-codec:v:0" ] && [ "$a" = "copy" ] && vcopy=1
     # a graphical subtitle burn-in starts its graph with the subtitle stream: "[0:3]scale=…[sub];[0:0]…"
     if [ "$prev" = "-filter_complex" ]; then
         case "$a" in "["*"[sub]"*) gsub=1 ;; esac
@@ -50,7 +53,7 @@ if [ "$hls" = 1 ] && [ "$gsub" = 0 ] && [ -n "$PROBESIZE$ANALYZEDURATION" ]; the
     echo "ffmpeg-proxy: probing with -probesize ${PROBESIZE:-unchanged} -analyzeduration ${ANALYZEDURATION:-unchanged}" >&2
 fi
 
-if [ "$hls" = 1 ] && [ -n "$REMOTE" ] && [ -x "$DIR/ffoffload" ]; then
+if [ "$hls" = 1 ] && [ "$vcopy" = 0 ] && [ -n "$REMOTE" ] && [ -x "$DIR/ffoffload" ]; then
     exec "$DIR/ffoffload" run "$REAL" "$REMOTE" "$@"
 fi
 exec "$REAL" "$@"
