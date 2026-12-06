@@ -917,6 +917,60 @@ static void *watch_client(void *arg) { /* the client hangs up on Jellyfin's "q",
 
 /* why this server can't run the translated command, or NULL: a QSV/VAAPI/OpenCL piece left untranslated, or a file
    it reads (an input, a subtitle file) that doesn't open within 3 s */
+/* ffmpeg's av_get_token: the text up to an unquoted, unescaped character of term; '…' is literal, \x is x */
+static char *av_token(const char **buf, const char *term) {
+	const char *p = *buf + strspn(*buf, " \n\t\r");
+	char *ret = xrealloc(NULL, strlen(p) + 1), *out = ret, *end = ret;
+	while (*p && !strchr(term, *p)) {
+		char c = *p++;
+		if (c == '\\' && *p) {
+			*out++ = *p++;
+			end = out;
+		} else if (c == '\'') {
+			while (*p && *p != '\'') *out++ = *p++;
+			if (*p) p++, end = out;
+		} else {
+			*out++ = c;
+		}
+	}
+	while (out > end && strchr(" \n\t\r", out[-1])) out--;
+	*out = 0;
+	*buf = p;
+	return ret;
+}
+
+/* the files the subtitles/ass filters of a filter graph read, unescaped as ffmpeg does it (graph level, then option
+   level): Jellyfin writes a ' in a path as '\\\'' */
+static void graph_files(const char *g, vec *files) {
+	const char *p = g;
+	while (*p) {
+		while (*p == '[' || *p == ' ') p = *p == '[' ? (strchr(p, ']') ? strchr(p, ']') + 1 : p + strlen(p)) : p + 1;
+		char *name = av_token(&p, "=,;["), *opts = NULL;
+		if (*p == '=') p++, opts = av_token(&p, "[],;");
+		if (opts && (!strcmp(name, "subtitles") || !strcmp(name, "ass"))) {
+			const char *o = opts;
+			for (int first = 1; *o; first = 0) {
+				char *k = av_token(&o, "=:");
+				if (*o == '=') {
+					o++;
+					char *v = av_token(&o, ":");
+					if (!strcmp(k, "f") || !strcmp(k, "filename")) vpush(files, v);
+					else free(v);
+				} else if (first) {
+					vpush(files, k);
+					k = NULL;
+				}
+				free(k);
+				if (*o == ':') o++;
+			}
+		}
+		free(name);
+		free(opts);
+		while (*p == '[') p = strchr(p, ']') ? strchr(p, ']') + 1 : p + strlen(p);
+		if (*p) p++;
+	}
+}
+
 static int is_path_opt(const char *o) {
 	return !strcmp(o, "-i") || !strcmp(o, "-y") || !strcmp(o, "-hls_segment_filename") || !strcmp(o, "-hls_fmp4_init_filename");
 }
@@ -929,20 +983,14 @@ static char *cannot_take(vec *cmd) {
 			if (!strcmp(cmd->v[i - 1], "-i")) vpush(&files, xstrdup(starts(a, "file:") ? a + 5 : a));
 			continue;
 		}
-		buf bare = {0}; /* the argument without its quoted parts (subtitle file names) */
+		const char *fo = cmd->v[i - 1];
+		if (!strcmp(fo, "-filter_complex") || !strcmp(fo, "-vf") || !strcmp(fo, "-filter:v") || !strcmp(fo, "-lavfi"))
+			graph_files(a, &files);
+		buf bare = {0}; /* the argument without its quoted parts (file names) */
 		for (const char *c = a; *c; c++) {
-			if (*c != '\'' ) { bput(&bare, c, 1); continue; }
-			const char *e = c + 1;
-			while (*e && *e != '\'') e += (*e == '\\' && e[1]) ? 2 : 1;
-			if (c > a + 1 && c[-1] == '=' && c[-2] == 'f' && (c == a + 2 || strchr(",:=", c[-3]))) {
-				buf f = {0}; /* f='…' of a subtitles filter */
-				for (const char *q = c + 1; q < e; q++) {
-					if (*q == '\\' && q + 1 < e) q++;
-					bput(&f, q, 1);
-				}
-				vpush(&files, bstr(&f));
-			}
-			if (!*e) break;
+			if (*c != '\'') { bput(&bare, c, 1); continue; }
+			const char *e = strchr(c + 1, '\'');
+			if (!e) break;
 			c = e;
 		}
 		const char *hw[] = {"qsv", "vaapi", "opencl", NULL};
