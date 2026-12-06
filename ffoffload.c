@@ -356,7 +356,33 @@ static char *xfilter(const char *f) {
 	return bstr(&out);
 }
 
-static char *xgraph(const char *g) {
+/* overlay_qsv=…:w=W:h=H scales the subtitle canvas (alphasrc, 1920x1080 for Jellyfin) to the video; overlay_videotoolbox
+ * can't, so the canvas is drawn at W x H to begin with (libass renders it at that size: sharper than scaling). */
+static char *canvas_size(const char *g) {
+	const char *o = strstr(g, "overlay_qsv="), *a = strstr(g, "alphasrc=s="), *e;
+	char key[4];
+	long wh[2] = {0, 0};
+	if (!o || !a) return xstrdup(g);
+	const char *end = o + strcspn(o, ",;["); /* the end of overlay_qsv's options */
+	for (int k = 0; k < 2; k++) {
+		snprintf(key, sizeof key, ":%c=", "wh"[k]);
+		const char *v = strstr(o, key);
+		if (v && v < end) wh[k] = strtol(v + 3, NULL, 10);
+	}
+	a += 11;
+	for (e = a; *e >= '0' && *e <= '9'; e++) {}
+	if (wh[0] <= 0 || wh[1] <= 0 || *e != 'x') return xstrdup(g);
+	for (e++; *e >= '0' && *e <= '9'; e++) {}
+	buf b = {0};
+	char sz[48];
+	bput(&b, g, a - g);
+	bput(&b, sz, snprintf(sz, sizeof sz, "%ldx%ld", wh[0], wh[1]));
+	bputs(&b, e);
+	return bstr(&b);
+}
+
+static char *xgraph(const char *g0) {
+	char *g = canvas_size(g0);
 	vec chains = split_top(g, ';'), done = {0};
 	for (size_t c = 0; c < chains.n; c++) {
 		vec fs = split_top(chains.v[c], ','), out = {0};
@@ -382,6 +408,7 @@ static char *xgraph(const char *g) {
 	char *r = vjoin(&done, ";");
 	vfree(&chains);
 	vfree(&done);
+	free(g);
 	return r;
 }
 
